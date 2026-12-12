@@ -38,7 +38,8 @@ impl TcpKeepalive {
 
     /// Drop the connection after `retries` unanswered probes.
     ///
-    /// Ignored on platforms where the retry count cannot be set.
+    /// The connect fails if the platform rejects the retry count. Platforms where socket2
+    /// omits the retry count use the system default.
     pub const fn retries(mut self, retries: u32) -> Self {
         self.retries = Some(retries);
         self
@@ -206,6 +207,12 @@ mod tests {
 
         let socket = socket2::SockRef::from(&stream);
         assert!(socket.keepalive().unwrap());
+        #[cfg(not(any(
+            windows,
+            target_os = "haiku",
+            target_os = "openbsd",
+            target_os = "vita"
+        )))]
         assert_eq!(
             socket.tcp_keepalive_time().unwrap(),
             Duration::from_secs(30)

@@ -228,7 +228,8 @@ pub async fn connect_tcp_with<Ws: WithSocket>(
 ///
 /// If `host` is a hostname, attempt to connect to each address it resolves to.
 ///
-/// Set `TCP_NODELAY` and apply `options` after the connection succeeds.
+/// This implements the same behavior as [`tokio::net::TcpStream::connect()`] and additionally sets the `TCP_NODELAY` flag.
+/// It also applies `options` after the connection succeeds.
 #[cfg(feature = "_rt-async-io")]
 async fn connect_tcp_async_io(
     host: SocketHost<'_>,
@@ -284,7 +285,9 @@ async fn connect_tcp_async_io(
     any(feature = "_rt-tokio", feature = "_rt-async-io")
 ))]
 mod tests {
-    use super::{connect_tcp_with, Socket, TcpKeepalive, TcpOptions, WithSocket};
+    use super::{
+        connect_tcp, connect_tcp_with, Socket, SocketHost, TcpKeepalive, TcpOptions, WithSocket,
+    };
     use socket2::SockRef;
     use std::any::Any;
     use std::net::TcpListener;
@@ -300,8 +303,7 @@ mod tests {
         }
     }
 
-    async fn connect(listener: &TcpListener) -> Box<dyn Any + Send> {
-        let addr = listener.local_addr().unwrap();
+    async fn connect_with_options(host: SocketHost<'_>, port: u16) -> Box<dyn Any + Send> {
         let keepalive = TcpKeepalive::new(Duration::from_secs(30))
             .interval(Duration::from_secs(10))
             .retries(3);
@@ -309,14 +311,14 @@ mod tests {
             .keepalive(Some(keepalive))
             .user_timeout(Some(Duration::from_secs(60)));
 
-        connect_tcp_with(addr.ip().into(), addr.port(), &options, CaptureSocket)
+        connect_tcp_with(host, port, &options, CaptureSocket)
             .await
             .unwrap()
     }
 
     fn assert_tcp_options(socket: SockRef<'_>) {
         assert!(socket.tcp_nodelay().unwrap());
-        assert!(socket.keepalive().unwrap());
+        assert!(socket.keepalive().unwrap(), "SO_KEEPALIVE is off");
         assert_eq!(
             socket.tcp_keepalive_time().unwrap(),
             Duration::from_secs(30)
@@ -332,28 +334,60 @@ mod tests {
         );
     }
 
+    fn assert_default_tcp_options(socket: SockRef<'_>) {
+        assert!(socket.tcp_nodelay().unwrap());
+        assert!(!socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_user_timeout().unwrap(), None);
+    }
+
     #[cfg(feature = "_rt-tokio")]
     #[test]
     fn connect_tcp_with_applies_options_on_tokio() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let socket = runtime.block_on(connect(&listener));
+        let socket = runtime.block_on(connect_with_options(addr.ip().into(), addr.port()));
         let socket = socket.downcast_ref::<tokio::net::TcpStream>().unwrap();
         assert_tcp_options(SockRef::from(socket));
+
+        let socket = runtime
+            .block_on(connect_tcp(addr.ip().into(), addr.port(), CaptureSocket))
+            .unwrap();
+        let socket = socket.downcast_ref::<tokio::net::TcpStream>().unwrap();
+        assert_default_tcp_options(SockRef::from(socket));
     }
 
     #[cfg(feature = "_rt-async-io")]
     #[test]
     fn connect_tcp_with_applies_options_on_async_io() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = async_io::block_on(connect(&listener));
-        let socket = socket
-            .downcast_ref::<async_io::Async<std::net::TcpStream>>()
-            .unwrap();
-        assert_tcp_options(SockRef::from(socket.get_ref()));
+        use async_io::{block_on, Async};
+        use std::net::TcpStream;
+
+        let listener = TcpListener::bind(("localhost", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hosts = [
+            addr.ip().into(),
+            // The hostname route needs an executor for spawn_blocking.
+            #[cfg(any(
+                feature = "_rt-async-global-executor",
+                feature = "_rt-async-std",
+                feature = "_rt-smol",
+            ))]
+            SocketHost::Str("localhost"),
+        ];
+        for host in hosts {
+            let socket = block_on(connect_with_options(host, addr.port()));
+            let socket = socket.downcast_ref::<Async<TcpStream>>().unwrap();
+            assert_eq!(socket.get_ref().peer_addr().unwrap(), addr);
+            assert_tcp_options(SockRef::from(socket.get_ref()));
+        }
+
+        let socket = block_on(connect_tcp(addr.ip().into(), addr.port(), CaptureSocket)).unwrap();
+        let socket = socket.downcast_ref::<Async<TcpStream>>().unwrap();
+        assert_default_tcp_options(SockRef::from(socket.get_ref()));
     }
 }
 
