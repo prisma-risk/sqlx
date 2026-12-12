@@ -11,6 +11,9 @@ use bytes::BufMut;
 use cfg_if::cfg_if;
 
 mod buffered;
+mod tcp;
+
+pub use tcp::{TcpKeepalive, TcpOptions};
 
 pub trait Socket: Send + Sync + Unpin + 'static {
     fn try_read(&mut self, buf: &mut dyn ReadBuf) -> io::Result<usize>;
@@ -186,6 +189,17 @@ pub async fn connect_tcp<Ws: WithSocket>(
     port: u16,
     with_socket: Ws,
 ) -> crate::Result<Ws::Output> {
+    connect_tcp_with(host, port, &TcpOptions::default(), with_socket).await
+}
+
+/// Connect a TCP socket to `host` and `port` and apply `options` to it before `with_socket` sees
+/// it.
+pub async fn connect_tcp_with<Ws: WithSocket>(
+    host: SocketHost<'_>,
+    port: u16,
+    options: &TcpOptions,
+    with_socket: Ws,
+) -> crate::Result<Ws::Output> {
     #[cfg(feature = "_rt-tokio")]
     if crate::rt::rt_tokio::available() {
         use tokio::net::TcpStream;
@@ -196,14 +210,16 @@ pub async fn connect_tcp<Ws: WithSocket>(
         };
 
         socket.set_nodelay(true)?;
+        options.apply(socket2::SockRef::from(&socket))?;
         return Ok(with_socket.with_socket(socket).await);
     }
 
     cfg_if! {
         if #[cfg(feature = "_rt-async-io")] {
-            Ok(with_socket.with_socket(connect_tcp_async_io(host, port).await?).await)
+            let socket = connect_tcp_async_io(host, port, options).await?;
+            Ok(with_socket.with_socket(socket).await)
         } else {
-            crate::rt::missing_rt((host.try_as_ip(), port, with_socket))
+            crate::rt::missing_rt((host.try_as_ip(), port, options, with_socket))
         }
     }
 }
@@ -212,9 +228,13 @@ pub async fn connect_tcp<Ws: WithSocket>(
 ///
 /// If `host` is a hostname, attempt to connect to each address it resolves to.
 ///
-/// This implements the same behavior as [`tokio::net::TcpStream::connect()`] and additionally sets the `TCP_NODELAY` flag.
+/// Set `TCP_NODELAY` and apply `options` after the connection succeeds.
 #[cfg(feature = "_rt-async-io")]
-async fn connect_tcp_async_io(host: SocketHost<'_>, port: u16) -> crate::Result<impl Socket> {
+async fn connect_tcp_async_io(
+    host: SocketHost<'_>,
+    port: u16,
+    options: &TcpOptions,
+) -> crate::Result<impl Socket> {
     use async_io::Async;
     use std::net::{TcpStream, ToSocketAddrs};
 
@@ -222,6 +242,7 @@ async fn connect_tcp_async_io(host: SocketHost<'_>, port: u16) -> crate::Result<
         Ok(addr) => {
             let socket = Async::<TcpStream>::connect((addr, port)).await?;
             socket.get_ref().set_nodelay(true)?;
+            options.apply(socket2::SockRef::from(socket.get_ref()))?;
             return Ok(socket);
         }
         Err(host) => host.into(),
@@ -238,6 +259,7 @@ async fn connect_tcp_async_io(host: SocketHost<'_>, port: u16) -> crate::Result<
         match Async::<TcpStream>::connect(socket_addr).await {
             Ok(stream) => {
                 stream.get_ref().set_nodelay(true)?;
+                options.apply(socket2::SockRef::from(stream.get_ref()))?;
                 return Ok(stream);
             }
             Err(e) => last_err = Some(e),
@@ -254,6 +276,85 @@ async fn connect_tcp_async_io(host: SocketHost<'_>, port: u16) -> crate::Result<
             )
         })
         .into())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    test,
+    any(feature = "_rt-tokio", feature = "_rt-async-io")
+))]
+mod tests {
+    use super::{connect_tcp_with, Socket, TcpKeepalive, TcpOptions, WithSocket};
+    use socket2::SockRef;
+    use std::any::Any;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    struct CaptureSocket;
+
+    impl WithSocket for CaptureSocket {
+        type Output = Box<dyn Any + Send>;
+
+        async fn with_socket<S: Socket>(self, socket: S) -> Self::Output {
+            Box::new(socket)
+        }
+    }
+
+    async fn connect(listener: &TcpListener) -> Box<dyn Any + Send> {
+        let addr = listener.local_addr().unwrap();
+        let keepalive = TcpKeepalive::new(Duration::from_secs(30))
+            .interval(Duration::from_secs(10))
+            .retries(3);
+        let options = TcpOptions::default()
+            .keepalive(Some(keepalive))
+            .user_timeout(Some(Duration::from_secs(60)));
+
+        connect_tcp_with(addr.ip().into(), addr.port(), &options, CaptureSocket)
+            .await
+            .unwrap()
+    }
+
+    fn assert_tcp_options(socket: SockRef<'_>) {
+        assert!(socket.tcp_nodelay().unwrap());
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+        assert_eq!(
+            socket.tcp_user_timeout().unwrap(),
+            Some(Duration::from_secs(60))
+        );
+    }
+
+    #[cfg(feature = "_rt-tokio")]
+    #[test]
+    fn connect_tcp_with_applies_options_on_tokio() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let socket = runtime.block_on(connect(&listener));
+        let socket = socket.downcast_ref::<tokio::net::TcpStream>().unwrap();
+        assert_tcp_options(SockRef::from(socket));
+    }
+
+    #[cfg(feature = "_rt-async-io")]
+    #[test]
+    fn connect_tcp_with_applies_options_on_async_io() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = async_io::block_on(connect(&listener));
+        let socket = socket
+            .downcast_ref::<async_io::Async<std::net::TcpStream>>()
+            .unwrap();
+        assert_tcp_options(SockRef::from(socket.get_ref()));
+    }
 }
 
 /// Connect a Unix Domain Socket at the given path.

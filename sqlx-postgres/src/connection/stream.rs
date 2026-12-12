@@ -44,11 +44,12 @@ impl PgStream {
         let socket_result = match options.make_socket_path() {
             Some(ref path) => net::connect_uds(path, MaybeUpgradeTls(options)).await?,
             None => {
-                net::connect_tcp(
+                net::connect_tcp_with(
                     options
                         .hostaddr
                         .map_or_else(|| (&options.host).into(), Into::into),
                     options.port,
+                    &options.tcp,
                     MaybeUpgradeTls(options),
                 )
                 .await?

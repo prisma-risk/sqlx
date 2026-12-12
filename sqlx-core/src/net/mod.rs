@@ -2,7 +2,8 @@ mod socket;
 pub mod tls;
 
 pub use socket::{
-    connect_tcp, connect_uds, BufferedSocket, Socket, SocketIntoBox, WithSocket, WriteBuffer,
+    connect_tcp, connect_tcp_with, connect_uds, BufferedSocket, Socket, SocketIntoBox,
+    TcpKeepalive, TcpOptions, WithSocket, WriteBuffer,
 };
 use std::fmt::{Debug, Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
