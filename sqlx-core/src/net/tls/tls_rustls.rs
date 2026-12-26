@@ -120,6 +120,9 @@ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Err
         feature = "_tls-rustls-ring-webpki",
         feature = "_tls-rustls-ring-native-roots"
     ))]
+    // rustls 0.23.48 deprecates this provider, because it has no post-quantum algorithms. The
+    // feature flag asks for it by name.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     // Unwrapping is safe here because we use a default provider.
@@ -171,6 +174,9 @@ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Err
         }
 
         if tls_config.accept_invalid_hostnames {
+            // Newer rustls releases deprecate this function. It selects the process default
+            // provider, and a change of the provider is a change of behavior.
+            #[allow(deprecated)]
             let verifier = WebPkiServerVerifier::builder(Arc::new(cert_store))
                 .build()
                 .map_err(|err| Error::Tls(err.into()))?;
