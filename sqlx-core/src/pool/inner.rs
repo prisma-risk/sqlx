@@ -8,6 +8,7 @@ use crossbeam_queue::ArrayQueue;
 
 use crate::sync::{AsyncSemaphore, AsyncSemaphoreReleaser};
 
+use std::borrow::Cow;
 use std::cmp;
 use std::future::{self, Future};
 use std::pin::pin;
@@ -346,6 +347,8 @@ impl<DB: Database> PoolInner<DB> {
 
         let mut backoff = Duration::from_millis(10);
         let max_backoff = deadline_as_timeout(deadline)? / 5;
+        // The outer option tracks whether we have logged an error, even without a SQLSTATE.
+        let mut last_warned_sqlstate: Option<Option<String>> = None;
 
         loop {
             let timeout = deadline_as_timeout(deadline)?;
@@ -391,7 +394,19 @@ impl<DB: Database> PoolInner<DB> {
                 Ok(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionRefused => (),
 
                 // We got a transient database error, retry.
-                Ok(Err(Error::Database(error))) if error.is_transient_in_connect_phase() => (),
+                Ok(Err(Error::Database(error))) if error.is_transient_in_connect_phase() => {
+                    let sqlstate = error.code();
+                    if last_warned_sqlstate.as_ref().map(Option::as_deref)
+                        != Some(sqlstate.as_deref())
+                    {
+                        tracing::warn!(
+                            sqlstate = sqlstate.as_deref(),
+                            server_message = error.message(),
+                            "retrying connection after a transient database error"
+                        );
+                        last_warned_sqlstate = Some(sqlstate.map(Cow::into_owned));
+                    }
+                }
 
                 // Any other error while connection should immediately
                 // terminate and bubble the error up
